@@ -14,6 +14,7 @@ import { TypingSlogan } from '~/components/TypingSlogan'
 import { UsageAction } from '~/components/UsageAction'
 import { UsageDescription } from '~/components/UsageDescription'
 import { UserKeyInput } from '~/components/UserKeyInput'
+import { useOpenRouterModels } from '~/hooks/useOpenRouterModels'
 import { useToast } from '~/hooks/use-toast'
 import { useLocalStorage } from '~/hooks/useLocalStorage'
 import { useSummarize } from '~/hooks/useSummarize'
@@ -22,6 +23,25 @@ import { DEFAULT_LANGUAGE } from '~/utils/constants/language'
 import { extractPage, extractUrl } from '~/utils/extractUrl'
 import { getVideoIdFromUrl } from '~/utils/getVideoIdFromUrl'
 import { VideoConfigSchema, videoConfigSchema } from '~/utils/schemas/video'
+
+const OPENROUTER_AUTH_URL = 'https://openrouter.ai/auth'
+
+function toBase64Url(bytes: Uint8Array) {
+  const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join('')
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function generatePkceVerifier(length = 64) {
+  const randomBytes = new Uint8Array(length)
+  window.crypto.getRandomValues(randomBytes)
+  return toBase64Url(randomBytes)
+}
+
+async function generatePkceChallenge(verifier: string) {
+  const encoded = new TextEncoder().encode(verifier)
+  const hashBuffer = await window.crypto.subtle.digest('SHA-256', encoded)
+  return toBase64Url(new Uint8Array(hashBuffer))
+}
 
 export const Home: NextPage<{
   showSingIn: (show: boolean) => void
@@ -43,6 +63,7 @@ export const Home: NextPage<{
   } = useForm<VideoConfigSchema>({
     defaultValues: {
       enableStream: true,
+      model: '',
       showTimestamp: false,
       showEmoji: true,
       detailLevel: 600,
@@ -57,6 +78,9 @@ export const Home: NextPage<{
   const [currentVideoId, setCurrentVideoId] = useState<string>('')
   const [currentVideoUrl, setCurrentVideoUrl] = useState<string>('')
   const [userKey, setUserKey] = useLocalStorage<string>('user-openai-apikey')
+  const [userBaseUrl, setUserBaseUrl] = useLocalStorage<string>('user-openai-base-url')
+  const [oauthLoading, setOauthLoading] = useState(false)
+  const { models: openRouterModels, latestModel, loading: modelLoading } = useOpenRouterModels()
   const { loading, summary, resetSummary, summarize } = useSummarize(showSingIn, getValues('enableStream'))
   const { toast } = useToast()
   const { analytics } = useAnalytics()
@@ -72,6 +96,16 @@ export const Home: NextPage<{
   useEffect(() => {
     licenseKey && setUserKey(licenseKey)
   }, [licenseKey])
+
+  useEffect(() => {
+    if (!openRouterModels.length) {
+      return
+    }
+    const currentModel = getValues('model')
+    if (!currentModel) {
+      setValue('model', openRouterModels[0].id)
+    }
+  }, [openRouterModels, getValues, setValue])
 
   useEffect(() => {
     // https://www.youtube.com/watch?v=DHhOgWPKIKU
@@ -123,7 +157,7 @@ export const Home: NextPage<{
       setCurrentVideoId(id)
       await summarize(
         { videoId: id, service: VideoService.Youtube, ...formValues },
-        { userKey, shouldShowTimestamp: shouldShowTimestamp },
+        { userKey, baseUrl: userBaseUrl, shouldShowTimestamp: shouldShowTimestamp },
       )
       return
     }
@@ -137,7 +171,7 @@ export const Home: NextPage<{
     setCurrentVideoId(videoId)
     await summarize(
       { service: VideoService.Bilibili, videoId, pageNumber, ...formValues },
-      { userKey, shouldShowTimestamp },
+      { userKey, baseUrl: userBaseUrl, shouldShowTimestamp },
     )
     setTimeout(() => {
       window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })
@@ -150,6 +184,49 @@ export const Home: NextPage<{
   }
   const handleApiKeyChange = (e: any) => {
     setUserKey(e.target.value)
+  }
+  const handleBaseUrlChange = (e: any) => {
+    setUserBaseUrl(e.target.value)
+  }
+
+  const handleOpenRouterOAuth = async () => {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    if (!window.crypto?.subtle) {
+      toast({
+        variant: 'destructive',
+        title: '浏览器不支持 OAuth 授权',
+        description: '请升级浏览器后重试。',
+      })
+      return
+    }
+
+    try {
+      setOauthLoading(true)
+      const codeVerifier = generatePkceVerifier()
+      const codeChallenge = await generatePkceChallenge(codeVerifier)
+      const state = generatePkceVerifier(32)
+      const callbackUrl = `${window.location.origin}/openrouter/callback`
+      sessionStorage.setItem('openrouter_oauth_state', state)
+      sessionStorage.setItem('openrouter_oauth_code_verifier', codeVerifier)
+
+      const params = new URLSearchParams({
+        callback_url: callbackUrl,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+        state,
+      })
+      window.location.assign(`${OPENROUTER_AUTH_URL}?${params.toString()}`)
+    } catch (error: any) {
+      setOauthLoading(false)
+      toast({
+        variant: 'destructive',
+        title: 'OpenRouter OAuth 初始化失败',
+        description: error?.message || '请稍后重试',
+      })
+    }
   }
 
   const handleInputChange = async (e: any) => {
@@ -170,9 +247,16 @@ export const Home: NextPage<{
   return (
     <div className="mt-10 w-full px-4 sm:mt-40 lg:px-0">
       <UsageDescription />
-      <TypingSlogan />
+      <TypingSlogan latestModelName={latestModel?.name} />
       <UsageAction />
-      <UserKeyInput value={userKey} onChange={handleApiKeyChange} />
+      <UserKeyInput
+        value={userKey}
+        onChange={handleApiKeyChange}
+        baseUrl={userBaseUrl}
+        onBaseUrlChange={handleBaseUrlChange}
+        oauthLoading={oauthLoading}
+        onStartOpenRouterOAuth={handleOpenRouterOAuth}
+      />
       <form onSubmit={handleSubmit(onFormSubmit)} className="grid place-items-center">
         <input
           type="text"
@@ -182,7 +266,12 @@ export const Home: NextPage<{
           placeholder={'输入 bilibili.com/youtube.com 视频链接，按下「回车」'}
         />
         <SubmitButton loading={loading} />
-        <PromptOptions getValues={getValues} register={register} />
+        <PromptOptions
+          getValues={getValues}
+          register={register}
+          modelOptions={openRouterModels}
+          modelLoading={modelLoading}
+        />
       </form>
       {summary && (
         <SummaryResult
